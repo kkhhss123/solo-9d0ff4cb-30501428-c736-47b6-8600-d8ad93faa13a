@@ -1,0 +1,8 @@
+.pylib/
+.rundata/
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm

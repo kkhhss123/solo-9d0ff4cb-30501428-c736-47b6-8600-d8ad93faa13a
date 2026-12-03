@@ -1,0 +1,6 @@
+.git
+.pylib
+.rundata
+__pycache__
+*.pyc
+.venv

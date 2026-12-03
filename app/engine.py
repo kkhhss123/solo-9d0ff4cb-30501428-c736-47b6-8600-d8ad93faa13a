@@ -1,0 +1,385 @@
+"""停机预算演练核心引擎（纯标准库，不依赖 Flask，便于单测）。
+
+领域规则
+--------
+1. 演练时钟 clock_now 为整数分钟，由值班员在页面推进。
+2. 停机预算 budget 是“最近 30 分钟”的滚动窗口：统计区间为
+   [clock_now - 29, clock_now]，共 30 个分钟槽。
+3. 同一分钟可以有多份停机报告，但该分钟只扣一次预算；撤回其中一份后
+   若仍有其它报告，该分钟继续扣费（报告按 id 独立跟踪，分钟按
+   active 报告去重计数）。
+4. 预算用完时仍可提交构建，进入 waiting（待发），线上版本保持不变。
+5. 每次状态变化都触发续办评估：按 FIFO 检查 waiting 构建。已到准备
+   完成时刻（ready_at <= clock_now）且预算有余（窗口内停机分钟数 <
+   预算）的候选，自动切为线上；预算不足则继续等，线上照常服务。
+6. 构建切换前再次核对当时预算；切换本身不额外扣预算，只有停机分钟
+   占预算。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+
+WINDOW_MINUTES = 30
+DEFAULT_BUDGET = 3
+DEFAULT_CLOCK = 1000
+
+BUILD_WAITING = "waiting"
+BUILD_LIVE = "live"
+
+
+class DrillError(ValueError):
+    """面向用户的输入/规则错误（HTTP 400）。"""
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS config(
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    clock_now INTEGER NOT NULL,
+    budget INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS downtime_reports(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    minute INTEGER NOT NULL,
+    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+    created_clock INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reports_minute ON downtime_reports(minute);
+CREATE TABLE IF NOT EXISTS builds(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version TEXT NOT NULL UNIQUE,
+    submitted_clock INTEGER NOT NULL,
+    prep_minutes INTEGER NOT NULL,
+    ready_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('waiting', 'live'))
+);
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    clock INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+"""
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+def init_db(db_path: str) -> None:
+    with connect(db_path) as conn:
+        conn.executescript(SCHEMA)
+        row = conn.execute("SELECT id FROM config WHERE id = 1").fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO config(id, clock_now, budget) VALUES (1, ?, ?)",
+                (DEFAULT_CLOCK, DEFAULT_BUDGET),
+            )
+            log_event(conn, "init", f"演练初始化：时钟 {DEFAULT_CLOCK}，预算 {DEFAULT_BUDGET} 分钟")
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def log_event(conn: sqlite3.Connection, kind: str, message: str) -> None:
+    clock = get_clock(conn)
+    conn.execute(
+        "INSERT INTO events(clock, kind, message) VALUES (?, ?, ?)",
+        (clock, kind, message),
+    )
+
+
+def get_clock(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT clock_now FROM config WHERE id = 1").fetchone()[0]
+
+
+def get_budget(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT budget FROM config WHERE id = 1").fetchone()[0]
+
+
+def window_start(clock_now: int) -> int:
+    """最近 30 分钟窗口的下界（含），即 clock_now - 29。"""
+    return clock_now - WINDOW_MINUTES + 1
+
+
+def used_minutes(conn: sqlite3.Connection, clock_now: int | None = None) -> int:
+    """窗口内被停机占用的去重分钟数。"""
+    if clock_now is None:
+        clock_now = get_clock(conn)
+    row = conn.execute(
+        """
+        SELECT COUNT(DISTINCT minute) FROM downtime_reports
+        WHERE active = 1 AND minute >= ? AND minute <= ?
+        """,
+        (window_start(clock_now), clock_now),
+    ).fetchone()
+    return row[0]
+
+
+def budget_state(conn: sqlite3.Connection) -> dict:
+    clock_now = get_clock(conn)
+    budget = get_budget(conn)
+    used = used_minutes(conn, clock_now)
+    return {
+        "clock_now": clock_now,
+        "window_minutes": WINDOW_MINUTES,
+        "window_start": window_start(clock_now),
+        "window_end": clock_now,
+        "budget": budget,
+        "used": used,
+        "remaining": budget - used,
+        "exhausted": used >= budget,
+    }
+
+
+def _advance_clock(conn: sqlite3.Connection, minutes: int) -> int:
+    if not isinstance(minutes, int) or minutes <= 0:
+        raise DrillError("推进分钟数必须是正整数")
+    new_clock = get_clock(conn) + minutes
+    conn.execute("UPDATE config SET clock_now = ? WHERE id = 1", (new_clock,))
+    log_event(conn, "clock", f"演练时钟推进 {minutes} 分钟 → {new_clock}")
+    return new_clock
+
+
+def _set_budget(conn: sqlite3.Connection, budget: int) -> None:
+    if not isinstance(budget, int) or budget < 0:
+        raise DrillError("预算必须是不小于 0 的整数")
+    old = get_budget(conn)
+    conn.execute("UPDATE config SET budget = ? WHERE id = 1", (budget,))
+    log_event(conn, "budget", f"停机预算调整：{old} → {budget} 分钟")
+
+
+def add_report(conn: sqlite3.Connection, minute: int) -> dict:
+    clock_now = get_clock(conn)
+    if not isinstance(minute, int):
+        raise DrillError("分钟必须是整数")
+    if minute < 0:
+        raise DrillError("分钟不能为负数")
+    if minute > clock_now:
+        raise DrillError(f"不能补报未来的停机（当前时钟 {clock_now}）")
+    with transaction(conn):
+        existing_active = conn.execute(
+            "SELECT COUNT(*) AS c FROM downtime_reports WHERE minute = ? AND active = 1",
+            (minute,),
+        ).fetchone()["c"]
+        cur = conn.execute(
+            "INSERT INTO downtime_reports(minute, active, created_clock) VALUES (?, 1, ?)",
+            (minute, clock_now),
+        )
+        report_id = cur.lastrowid
+        if existing_active == 0:
+            msg = f"补报停机报告 #{report_id}：分钟 {minute} 首次占用，扣 1 分钟预算"
+        else:
+            msg = (
+                f"补报停机报告 #{report_id}：分钟 {minute} 已有 {existing_active} 份报告，"
+                "同分钟只扣一次，不重复扣费"
+            )
+        log_event(conn, "report_add", msg)
+        promoted = evaluate_builds(conn)
+    return {"report_id": report_id, "promoted": promoted}
+
+
+def withdraw_report(conn: sqlite3.Connection, report_id: int) -> dict:
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT id, minute, active FROM downtime_reports WHERE id = ?",
+            (report_id,),
+        ).fetchone()
+        if row is None:
+            raise DrillError(f"停机报告 #{report_id} 不存在")
+        if not row["active"]:
+            raise DrillError(f"停机报告 #{report_id} 已撤回，不能重复撤回")
+        minute = row["minute"]
+        conn.execute(
+            "UPDATE downtime_reports SET active = 0 WHERE id = ?", (report_id,)
+        )
+        still = conn.execute(
+            "SELECT COUNT(*) AS c FROM downtime_reports WHERE minute = ? AND active = 1",
+            (minute,),
+        ).fetchone()["c"]
+        if still > 0:
+            msg = (
+                f"撤回停机报告 #{report_id}：分钟 {minute} 仍有 {still} 份报告，"
+                "该分钟继续占用预算"
+            )
+        else:
+            in_window = window_start(get_clock(conn)) <= minute <= get_clock(conn)
+            tail = "该分钟释放，预算恢复 1 分钟" if in_window else "该分钟已在窗口外，预算无变化"
+            msg = f"撤回停机报告 #{report_id}：分钟 {minute} 已无有效报告，{tail}"
+        log_event(conn, "report_withdraw", msg)
+        promoted = evaluate_builds(conn)
+    return {"report_id": report_id, "promoted": promoted}
+
+
+def submit_build(conn: sqlite3.Connection, version: str, prep_minutes: int) -> dict:
+    if not isinstance(version, str) or not version.strip():
+        raise DrillError("版本号不能为空")
+    version = version.strip()
+    if not isinstance(prep_minutes, int) or prep_minutes < 0:
+        raise DrillError("准备延时必须是不小于 0 的整数分钟")
+    with transaction(conn):
+        dup = conn.execute(
+            "SELECT id FROM builds WHERE version = ?", (version,)
+        ).fetchone()
+        if dup is not None:
+            raise DrillError(f"版本 {version} 已存在，版本号必须唯一")
+        clock_now = get_clock(conn)
+        ready_at = clock_now + prep_minutes
+        cur = conn.execute(
+            """
+            INSERT INTO builds(version, submitted_clock, prep_minutes, ready_at, status)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (version, clock_now, prep_minutes, ready_at, BUILD_WAITING),
+        )
+        build_id = cur.lastrowid
+        state = budget_state(conn)
+        if state["exhausted"]:
+            msg = (
+                f"提交构建 {version}（#{build_id}），准备 {prep_minutes} 分钟，"
+                f"将于时钟 {ready_at} 就绪；预算已用完，进入待发，线上版本保持不变"
+            )
+        else:
+            msg = (
+                f"提交构建 {version}（#{build_id}），准备 {prep_minutes} 分钟，"
+                f"将于时钟 {ready_at} 就绪"
+            )
+        log_event(conn, "build_submit", msg)
+        promoted = evaluate_builds(conn)
+    return {"build_id": build_id, "version": version, "ready_at": ready_at,
+            "promoted": promoted}
+
+
+def evaluate_builds(conn: sqlite3.Connection) -> list[dict]:
+    """续办评估：FIFO 处理 waiting 构建，返回本次切上线的构建列表。
+
+    每个候选切换前都重新核对当时预算；预算不足则该候选继续等，
+    后面的候选也不允许插队（FIFO），线上照常服务。
+    """
+    clock_now = get_clock(conn)
+    promoted: list[dict] = []
+    rows = conn.execute(
+        "SELECT * FROM builds WHERE status = ? ORDER BY id ASC", (BUILD_WAITING,)
+    ).fetchall()
+    for row in rows:
+        state = budget_state(conn)
+        if row["ready_at"] > clock_now:
+            # 排在队首但还没准备好；后面的也不能越过它（FIFO）
+            break
+        if state["exhausted"]:
+            log_event(
+                conn,
+                "build_hold",
+                f"候选 {row['version']}（#{row['id']}）已就绪但预算已用完"
+                f"（窗口停机 {state['used']}/{state['budget']}），继续等待，线上照常服务",
+            )
+            break
+        previous = conn.execute(
+            "SELECT version FROM builds WHERE status = ? ORDER BY id DESC LIMIT 1",
+            (BUILD_LIVE,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE builds SET status = ? WHERE id = ?", (BUILD_LIVE, row["id"])
+        )
+        prev_ver = previous["version"] if previous else "（无）"
+        log_event(
+            conn,
+            "build_promote",
+            f"预算有余（剩余 {state['remaining']} 分钟），自动续办："
+            f"{row['version']}（#{row['id']}）切换上线，替换 {prev_ver}",
+        )
+        promoted.append({"id": row["id"], "version": row["version"]})
+    return promoted
+
+
+def advance_clock(conn: sqlite3.Connection, minutes: int) -> dict:
+    with transaction(conn):
+        new_clock = _advance_clock(conn, minutes)
+        promoted = evaluate_builds(conn)
+    return {"clock_now": new_clock, "promoted": promoted}
+
+
+def set_budget(conn: sqlite3.Connection, budget: int) -> dict:
+    with transaction(conn):
+        _set_budget(conn, budget)
+        promoted = evaluate_builds(conn)
+    return {"budget": budget, "promoted": promoted}
+
+
+def live_version(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute(
+        "SELECT version FROM builds WHERE status = ? ORDER BY id DESC LIMIT 1",
+        (BUILD_LIVE,),
+    ).fetchone()
+    return row["version"] if row else None
+
+
+def list_reports(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT r.id, r.minute, r.active, r.created_clock,
+               (SELECT COUNT(*) FROM downtime_reports s
+                 WHERE s.minute = r.minute AND s.active = 1) AS active_same_minute
+        FROM downtime_reports r ORDER BY r.id DESC
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_builds(conn: sqlite3.Connection) -> list[dict]:
+    clock_now = get_clock(conn)
+    rows = conn.execute("SELECT * FROM builds ORDER BY id DESC").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["ready"] = clock_now >= d["ready_at"]
+        out.append(d)
+    return out
+
+
+def list_events(conn: sqlite3.Connection, limit: int = 100) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, clock, kind, message FROM events ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def snapshot(conn: sqlite3.Connection) -> dict:
+    return {
+        "budget": budget_state(conn),
+        "live_version": live_version(conn),
+        "reports": list_reports(conn),
+        "builds": list_builds(conn),
+        "events": list_events(conn),
+    }
+
+
+def reset(conn: sqlite3.Connection, budget: int = DEFAULT_BUDGET,
+          clock_now: int = DEFAULT_CLOCK) -> None:
+    """清空演练数据重新开始（测试/页面重置用）。"""
+    if not isinstance(budget, int) or budget < 0:
+        raise DrillError("预算必须是不小于 0 的整数")
+    if not isinstance(clock_now, int) or clock_now < 0:
+        raise DrillError("时钟必须是不小于 0 的整数")
+    with transaction(conn):
+        conn.execute("DELETE FROM events")
+        conn.execute("DELETE FROM builds")
+        conn.execute("DELETE FROM downtime_reports")
+        conn.execute(
+            "UPDATE config SET clock_now = ?, budget = ? WHERE id = 1",
+            (clock_now, budget),
+        )
+        log_event(conn, "reset", f"演练重置：时钟 {clock_now}，预算 {budget} 分钟")

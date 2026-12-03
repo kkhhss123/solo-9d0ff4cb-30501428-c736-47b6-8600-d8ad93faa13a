@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>停机预算演练 · 发布值班台</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449;
+    --text: #e2e8f0; --muted: #94a3b8; --line: #334155;
+    --green: #34d399; --red: #f87171; --amber: #fbbf24; --blue: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    padding: 16px 24px; background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 18px; margin: 0; }
+  header a { color: var(--blue); text-decoration: none; margin-left: auto; }
+  main { padding: 20px 24px; display: grid; gap: 16px; max-width: 1280px; margin: 0 auto; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .panel h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .stat-row { display: flex; justify-content: space-between; align-items: baseline; margin: 6px 0; }
+  .stat-row b { font-size: 22px; }
+  .bar { height: 10px; border-radius: 5px; background: var(--panel2); overflow: hidden; margin-top: 10px; }
+  .bar > i { display: block; height: 100%; background: var(--green); transition: width .2s; }
+  .bar.exhausted > i { background: var(--red); }
+  form { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  input {
+    background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 7px 10px; width: 110px;
+  }
+  input.wide { width: 100%; }
+  button {
+    background: var(--blue); color: #0b1220; border: 0; border-radius: 6px;
+    padding: 7px 14px; font-weight: 600; cursor: pointer;
+  }
+  button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--line); }
+  button.danger { background: var(--red); color: #1f0a0a; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; }
+  .tag.live { background: rgba(52,211,153,.15); color: var(--green); }
+  .tag.waiting { background: rgba(251,191,36,.15); color: var(--amber); }
+  .tag.off { background: rgba(248,113,113,.15); color: var(--red); }
+  .tag.on { background: rgba(96,165,250,.15); color: var(--blue); }
+  .muted { color: var(--muted); }
+  #flash { min-height: 20px; font-size: 13px; }
+  #flash.ok { color: var(--green); }
+  #flash.err { color: var(--red); }
+  .events { max-height: 260px; overflow: auto; }
+  .event { padding: 5px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .event .t { color: var(--muted); margin-right: 8px; font-variant-numeric: tabular-nums; }
+  .live-banner {
+    padding: 10px 14px; border-radius: 8px; font-weight: 600;
+    background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.4);
+  }
+  .live-banner.empty { background: rgba(248,113,113,.1); border-color: rgba(248,113,113,.4); color: var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛠 停机预算演练 · 发布值班台</h1>
+  <span class="muted" id="hdr-clock"></span>
+  <a href="/gateway/version" target="_blank" rel="noopener">🔗 打开服务入口（实际生效版本）↗</a>
+</header>
+<main>
+  <div id="flash"></div>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>预算状态（最近 30 分钟滚动窗口）</h2>
+      <div class="stat-row"><span>演练时钟</span><b id="s-clock">–</b></div>
+      <div class="stat-row"><span>统计窗口</span><b id="s-window" style="font-size:14px">–</b></div>
+      <div class="stat-row"><span>已用 / 预算（去重分钟）</span><b id="s-used">–</b></div>
+      <div class="stat-row"><span>剩余</span><b id="s-remaining">–</b></div>
+      <div class="bar" id="s-bar"><i style="width:0%"></i></div>
+      <p class="muted" id="s-exhausted" style="margin-top:8px"></p>
+      <form id="form-budget">
+        <input type="number" name="budget" min="0" placeholder="新预算" required>
+        <button type="submit">设置预算</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <h2>演练时钟</h2>
+      <p class="muted">时钟只由值班员手动推进；推进后自动重算窗口并续办待发构建。</p>
+      <form id="form-clock">
+        <input type="number" name="minutes" min="1" value="1" required>
+        <button type="submit">推进（分钟）</button>
+      </form>
+      <form id="form-reset">
+        <button type="submit" class="secondary">重置演练数据</button>
+      </form>
+      <h2 style="margin-top:18px">停机报告</h2>
+      <form id="form-report">
+        <input type="number" name="minute" min="0" placeholder="停机分钟" required>
+        <button type="submit">补报停机</button>
+      </form>
+      <p class="muted">同分钟多份报告只扣一次；撤回后仍有报告则继续扣。</p>
+    </section>
+
+    <section class="panel">
+      <h2>本地样例构建</h2>
+      <form id="form-build">
+        <input class="wide" type="text" name="version" placeholder="版本号，如 svc-1.4.2" required>
+        <input type="number" name="prep_minutes" min="0" placeholder="准备延时（分钟）" required>
+        <button type="submit">提交待发构建</button>
+      </form>
+      <p class="muted">预算用完也可提交：构建进入待发队列，线上版本不切换；预算恢复后按 FIFO 自动续办，切换前再次核对预算。</p>
+      <div id="live-box" class="live-banner empty">当前线上版本：–</div>
+    </section>
+  </div>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>构建队列</h2>
+      <table>
+        <thead><tr><th>#</th><th>版本</th><th>提交时钟</th><th>准备</th><th>就绪时刻</th><th>状态</th></tr></thead>
+        <tbody id="builds-body"><tr><td colspan="6" class="muted">暂无</td></tr></tbody>
+      </table>
+    </section>
+    <section class="panel">
+      <h2>停机报告</h2>
+      <table>
+        <thead><tr><th>#</th><th>分钟</th><th>同分钟有效份数</th><th>状态</th><th></th></tr></thead>
+        <tbody id="reports-body"><tr><td colspan="5" class="muted">暂无</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>事件日志（最新在上）</h2>
+    <div class="events" id="events-body"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function flash(msg, ok) {
+  const el = $("flash");
+  el.textContent = msg || "";
+  el.className = ok ? "ok" : "err";
+  if (ok) setTimeout(() => { el.textContent = ""; el.className = ""; }, 4000);
+}
+
+async function api(path, options) {
+  const res = await fetch(path, {
+    headers: {"Content-Type": "application/json"},
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function render(state) {
+  const b = state.budget;
+  $("hdr-clock").textContent = "时钟 " + b.clock_now + " 分钟";
+  $("s-clock").textContent = b.clock_now;
+  $("s-window").textContent = "[" + b.window_start + ", " + b.window_end + "]";
+  $("s-used").textContent = b.used + " / " + b.budget;
+  $("s-remaining").textContent = b.remaining;
+  const pct = b.budget > 0 ? Math.min(100, Math.round(b.used / b.budget * 100)) : (b.used > 0 ? 100 : 0);
+  const bar = $("s-bar");
+  bar.className = "bar" + (b.exhausted ? " exhausted" : "");
+  bar.firstElementChild.style.width = pct + "%";
+  $("s-exhausted").textContent = b.exhausted
+    ? "⛔ 预算已用完：新构建只能待发，线上照常服务"
+    : "✅ 预算有余：就绪的待发构建可自动续办";
+
+  const live = state.live_version;
+  const box = $("live-box");
+  if (live) {
+    box.className = "live-banner";
+    box.textContent = "当前线上版本：" + live;
+  } else {
+    box.className = "live-banner empty";
+    box.textContent = "当前线上版本：无（尚无构建完成切换）";
+  }
+
+  $("builds-body").innerHTML = state.builds.length ? "" : '<tr><td colspan="6" class="muted">暂无</td></tr>';
+  state.builds.forEach(x => {
+    const tr = document.createElement("tr");
+    let status;
+    if (x.status === "live") status = '<span class="tag live">线上</span>';
+    else if (x.ready) status = '<span class="tag waiting">待发·已就绪</span>';
+    else status = '<span class="tag waiting">待发·准备中</span>';
+    tr.innerHTML = `<td>${x.id}</td><td>${escapeHtml(x.version)}</td><td>${x.submitted_clock}</td>`
+      + `<td>${x.prep_minutes} 分钟</td><td>${x.ready_at}</td><td>${status}</td>`;
+    $("builds-body").appendChild(tr);
+  });
+
+  $("reports-body").innerHTML = state.reports.length ? "" : '<tr><td colspan="5" class="muted">暂无</td></tr>';
+  state.reports.forEach(r => {
+    const tr = document.createElement("tr");
+    const tag = r.active ? '<span class="tag on">有效</span>' : '<span class="tag off">已撤回</span>';
+    const btn = r.active ? `<button class="danger" onclick="withdraw(${r.id})">撤回</button>` : "";
+    tr.innerHTML = `<td>${r.id}</td><td>${r.minute}</td><td>${r.active_same_minute}</td><td>${tag}</td><td>${btn}</td>`;
+    $("reports-body").appendChild(tr);
+  });
+
+  $("events-body").innerHTML = state.events.map(e =>
+    `<div class="event"><span class="t">时钟 ${e.clock}</span>${escapeHtml(e.message)}</div>`
+  ).join("") || '<span class="muted">暂无事件</span>';
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function refresh() {
+  try { render((await api("/api/state"))); } catch (e) { /* 静默：下次轮询 */ }
+}
+
+async function postForm(formId, url, payload, label) {
+  $(formId).addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      const data = await api(url, {method: "POST", body: JSON.stringify(payload(ev))});
+      const n = data.promoted ? data.promoted.length : 0;
+      flash((label || "操作成功") + (n ? `，自动续办 ${n} 个构建上线` : ""), true);
+      ev.target.reset();
+      render(data.state);
+    } catch (e) { flash(e.message, false); }
+  });
+}
+
+postForm("form-budget", "/api/budget", e => ({budget: parseInt(e.target.budget.value, 10)}), "预算已更新");
+postForm("form-clock", "/api/clock/advance", e => ({minutes: parseInt(e.target.minutes.value, 10)}), "时钟已推进");
+postForm("form-report", "/api/reports", e => ({minute: parseInt(e.target.minute.value, 10)}), "停机报告已补报");
+postForm("form-build", "/api/builds", e => ({
+  version: e.target.version.value,
+  prep_minutes: parseInt(e.target.prep_minutes.value, 10),
+}), "构建已提交");
+
+$("form-reset").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!confirm("确认清空全部报告、构建和日志并重置演练？")) return;
+  try {
+    const data = await api("/api/reset", {method: "POST", body: "{}"});
+    flash("演练已重置", true);
+    render(data.state);
+  } catch (e) { flash(e.message, false); }
+});
+
+window.withdraw = async (id) => {
+  try {
+    const data = await api("/api/reports/" + id, {method: "DELETE"});
+    const n = data.promoted ? data.promoted.length : 0;
+    flash("报告已撤回" + (n ? "，预算恢复并自动续办 " + n + " 个构建" : ""), true);
+    render(data.state);
+  } catch (e) { flash(e.message, false); }
+};
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
