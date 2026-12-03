@@ -10,8 +10,11 @@
 """
 
 import os
+import io
+import struct
 import tempfile
 import unittest
+import zlib
 
 os.environ.setdefault("PYTHONPATH", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -20,10 +23,30 @@ from app.gateway import create_gateway  # noqa: E402
 from app.web import create_app  # noqa: E402
 
 
+def make_png(rgb=(52, 211, 153), size=(4, 4), note: bytes = b"") -> bytes:
+    """生成结构完整的最小 PNG（可选附加 tEXt 文本块）。"""
+    width, height = size
+    raw = b"".join(
+        b"\x00" + bytes(rgb) * width for _ in range(height)
+    )
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    out = engine.PNG_SIGNATURE + chunk(b"IHDR", ihdr)
+    if note:
+        out += chunk(b"tEXt", note)
+    out += chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    return out
+
+
 class EngineTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = os.path.join(self.tmp.name, "test.db")
+        self.image_dir = os.path.join(self.tmp.name, "badge-images")
         engine.init_db(self.db)
         self.conn = engine.connect(self.db)
 
@@ -224,14 +247,204 @@ class TestBudgetRecovery(EngineTestBase):
         self.assertEqual(engine.live_version(self.conn), "svc-stable")
 
 
+class TestBuildImages(EngineTestBase):
+    """构建标识图：提交、原子入队、按上线状态放行、旧地址与重置。"""
+
+    def _submit(self, version, prep, image=None):
+        return engine.submit_build(self.conn, version, prep, image=image,
+                                   image_dir=self.image_dir)
+
+    def test_no_image_build_still_queues(self):
+        out = self._submit("no-image-1.0", 0)
+        self.assertFalse(out["has_image"])
+        builds = engine.list_builds(self.conn)
+        self.assertEqual([b["version"] for b in builds], ["no-image-1.0"])
+        self.assertEqual(builds[0]["has_image"], 0)
+        self.assertFalse(
+            os.path.exists(engine.image_path(self.image_dir, out["build_id"]))
+        )
+
+    def test_valid_png_is_saved_and_hash_recorded(self):
+        png = make_png()
+        out = self._submit("with-image-1.0", 0, image=png)
+        self.assertTrue(out["has_image"])
+        path = engine.image_path(self.image_dir, out["build_id"])
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), png)
+        build = engine.get_build(self.conn, out["build_id"])
+        self.assertEqual(build["image_sha256"],
+                         engine.hashlib.sha256(png).hexdigest())
+
+    def test_truncated_png_rejected_and_not_queued(self):
+        png = make_png()
+        truncated = png[:-12]  # 砍掉 IEND 及前面部分，模拟“未收齐”
+        with self.assertRaises(engine.DrillError):
+            self._submit("trunc-1.0", 0, image=truncated)
+        self.assertEqual(engine.list_builds(self.conn), [])
+        self.assertEqual(os.listdir(self.image_dir) if os.path.isdir(self.image_dir) else [], [])
+
+    def test_non_png_rejected_and_not_queued(self):
+        with self.assertRaises(engine.DrillError):
+            self._submit("jpeg-1.0", 0, image=b"\xff\xd8\xff\xe0" + b"x" * 100)
+        self.assertEqual(engine.list_builds(self.conn), [])
+
+    def test_oversize_rejected_and_not_queued(self):
+        # 结构合法但超过 2 MiB 的 PNG：塞一个超大的 tEXt 块
+        big = make_png(note=b"x" * (engine.IMAGE_MAX_BYTES + 1))
+        with self.assertRaises(engine.DrillError):
+            self._submit("big-1.0", 0, image=big)
+        self.assertEqual(engine.list_builds(self.conn), [])
+
+    def test_exactly_2mib_png_accepted(self):
+        # 构造刚好等于 2 MiB 的完整 PNG（tEXt 块长度为补足量）
+        base = len(make_png(note=b""))
+        note_len = engine.IMAGE_MAX_BYTES - base - 12  # tEXt 块头 12 字节
+        png = make_png(note=b"x" * note_len)
+        self.assertEqual(len(png), engine.IMAGE_MAX_BYTES)
+        out = self._submit("edge-2mib", 0, image=png)
+        self.assertTrue(out["has_image"])
+
+    def test_save_failure_leaves_no_build(self):
+        # 用一个“目录路径”指向普通文件，mkstemp 必然失败
+        blocker = os.path.join(self.tmp.name, "not-a-dir")
+        with open(blocker, "w") as fh:
+            fh.write("x")
+        with self.assertRaises(engine.DrillError) as ctx:
+            engine.submit_build(self.conn, "save-fail-1.0", 0,
+                                image=make_png(), image_dir=blocker)
+        self.assertIn("保存失败", str(ctx.exception))
+        self.assertEqual(engine.list_builds(self.conn), [])
+
+    def test_duplicate_version_with_image_does_not_leave_file(self):
+        self._submit("dup-1.0", 0, image=make_png())
+        files_before = set(os.listdir(self.image_dir))
+        with self.assertRaises(engine.DrillError):
+            self._submit("dup-1.0", 0, image=make_png(rgb=(248, 113, 113)))
+        self.assertEqual(set(os.listdir(self.image_dir)), files_before)
+        self.assertEqual(len(engine.list_builds(self.conn)), 1)
+
+
+class TestGatewayImages(unittest.TestCase):
+    """服务入口只对“已记为上线”的构建放图；旧页面地址与重置语义。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "gw.db")
+        self.image_dir = os.path.join(self.tmp.name, "images")
+        self.web = create_app(self.db, image_dir=self.image_dir).test_client()
+        self.gw = create_gateway(self.db, image_dir=self.image_dir).test_client()
+        self.gw_prefixed = create_gateway(
+            self.db, image_dir=self.image_dir, public_prefix="/gateway"
+        ).test_client()
+        self.conn = engine.connect(self.db)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _submit(self, version, prep, image=None):
+        with self.conn as c:
+            return engine.submit_build(c, version, prep, image=image,
+                                       image_dir=self.image_dir)
+
+    def _badge(self, build_id, client=None):
+        return (client or self.gw).get(f"/builds/{build_id}/badge.png")
+
+    def test_waiting_build_image_not_exposed(self):
+        out = self._submit("waiting-1.0", 5, image=make_png())
+        resp = self._badge(out["build_id"])
+        self.assertEqual(resp.status_code, 404)
+        self.assertIn("尚未记为上线", resp.get_json()["error"])
+        # 控制台自己的服务查询能看到待发构建，但网关不暴露
+        self.assertEqual(self.gw.get("/version").status_code, 503)
+
+    def test_promoted_build_image_served_with_immutable_cache(self):
+        png = make_png()
+        out = self._submit("live-1.0", 0, image=png)
+        self.assertEqual(self.gw.get("/version").get_json()["live_build_id"],
+                         out["build_id"])
+        resp = self._badge(out["build_id"])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "image/png")
+        self.assertEqual(resp.data, png)
+        self.assertIn("immutable", resp.headers["Cache-Control"])
+
+    def test_old_page_badge_survives_new_version(self):
+        old_png = make_png(rgb=(96, 165, 250), note=b"old")
+        new_png = make_png(rgb=(248, 113, 113), note=b"new")
+        old = self._submit("page-old-1.0", 0, image=old_png)
+        # 模拟“已经打开的旧页面”：记下旧构建的图片地址，随后换版
+        old_url = f"/builds/{old['build_id']}/badge.png"
+        new = self._submit("page-new-2.0", 0, image=new_png)
+        self.assertNotEqual(old["build_id"], new["build_id"])
+
+        # 换版后按旧地址取图，仍是旧图（即使新版本已上线）
+        resp = self.gw.get(old_url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, old_png)
+        self.assertEqual(self.gw.get(f"/builds/{new['build_id']}/badge.png").data,
+                         new_png)
+        self.assertEqual(self.gw.get("/version").get_json()["live_version"],
+                         "page-new-2.0")
+
+    def test_old_page_badge_survives_without_image_on_new_version(self):
+        old_png = make_png()
+        old = self._submit("old-with-image", 0, image=old_png)
+        self._submit("new-no-image", 0)
+        self.assertEqual(self.gw.get(f"/builds/{old['build_id']}/badge.png").data,
+                         old_png)
+
+    def test_reset_invalidates_old_address_even_with_same_version(self):
+        png1 = make_png(rgb=(52, 211, 153))
+        old = self._submit("same-version", 0, image=png1)
+        old_url = f"/builds/{old['build_id']}/badge.png"
+        self.assertEqual(self.gw.get(old_url).status_code, 200)
+
+        with self.conn as c:
+            engine.reset(c, image_dir=self.image_dir)
+        self.assertEqual(self.gw.get(old_url).status_code, 404)
+
+        # 重新提交同名版本：新构建、新 id、新图；旧 id 地址仍失效
+        png2 = make_png(rgb=(251, 191, 36))
+        new = self._submit("same-version", 0, image=png2)
+        self.assertNotEqual(new["build_id"], old["build_id"])
+        self.assertEqual(self.gw.get(old_url).status_code, 404)
+        new_resp = self.gw.get(f"/builds/{new['build_id']}/badge.png")
+        self.assertEqual(new_resp.status_code, 200)
+        self.assertEqual(new_resp.data, png2)
+
+    def test_unknown_build_badge_404(self):
+        self.assertEqual(self._badge(999999).status_code, 404)
+
+    def test_sample_page_pins_build_and_badge_url(self):
+        png = make_png()
+        out = self._submit("sample-1.0", 0, image=png)
+        page = self.gw.get("/").get_data(as_text=True)
+        self.assertIn("sample-1.0", page)
+        self.assertIn(f"/builds/{out['build_id']}/badge.png", page)
+        # nginx 前缀部署时样例页图片地址要带 /gateway
+        page = self.gw_prefixed.get("/").get_data(as_text=True)
+        self.assertIn(f"/gateway/builds/{out['build_id']}/badge.png", page)
+        # 405：网关自身仍按去掉前缀后的 /builds/... 提供图片
+        self.assertEqual(
+            self._badge(out["build_id"], client=self.gw_prefixed).status_code, 200
+        )
+
+    def test_sample_page_without_live_returns_503(self):
+        resp = self.gw.get("/")
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("尚无已切换上线的构建", resp.get_data(as_text=True))
+
+
 class TestFlaskApi(unittest.TestCase):
     """API 层端到端（含校验与状态返回）。"""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = os.path.join(self.tmp.name, "api.db")
-        self.client = create_app(self.db).test_client()
-        self.gw = create_gateway(self.db).test_client()
+        self.image_dir = os.path.join(self.tmp.name, "images")
+        self.client = create_app(self.db, image_dir=self.image_dir).test_client()
+        self.gw = create_gateway(self.db, image_dir=self.image_dir).test_client()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -285,6 +498,76 @@ class TestFlaskApi(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 200)
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         self.assertEqual(self.gw.get("/healthz").status_code, 200)
+
+    def test_multipart_submit_with_image_via_web(self):
+        png = make_png()
+        resp = self.client.post(
+            "/api/builds",
+            data={"version": "api-img-1.0", "prep_minutes": "0",
+                  "image": (io.BytesIO(png), "badge.png", "image/png")},
+            content_type="multipart/form-data",
+        )
+        data = self._j(resp)
+        self.assertTrue(data["has_image"])
+        build_id = data["build_id"]
+        gw_img = self.gw.get(f"/builds/{build_id}/badge.png")
+        self.assertEqual(gw_img.status_code, 200)
+        self.assertEqual(gw_img.data, png)
+
+    def test_multipart_submit_without_file_keeps_original_flow(self):
+        resp = self.client.post(
+            "/api/builds",
+            data={"version": "api-noimg-1.0", "prep_minutes": "0",
+                  "image": (io.BytesIO(b""), "")},
+            content_type="multipart/form-data",
+        )
+        data = self._j(resp)
+        self.assertFalse(data["has_image"])
+        self.assertIn("api-noimg-1.0",
+                      [b["version"] for b in data["state"]["builds"]])
+        self.assertEqual(self.gw.get("/version").get_json()["live_version"],
+                         "api-noimg-1.0")
+
+    def test_oversize_upload_via_web_returns_json_and_no_build(self):
+        big = make_png(note=b"x" * (engine.IMAGE_MAX_BYTES + 1))
+        resp = self.client.post(
+            "/api/builds",
+            data={"version": "api-big-1.0", "prep_minutes": "0",
+                  "image": (io.BytesIO(big), "big.png", "image/png")},
+            content_type="multipart/form-data",
+        )
+        self.assertIn(resp.status_code, (400, 413))
+        self.assertIn("error", resp.get_json())
+        state = self._j(self.client.get("/api/state"))
+        self.assertEqual(state["builds"], [])
+
+    def test_bad_png_type_via_web_rejected(self):
+        resp = self.client.post(
+            "/api/builds",
+            data={"version": "api-jpeg-1.0", "prep_minutes": "0",
+                  "image": (io.BytesIO(b"\xff\xd8\xff\xe0garbage"), "x.png",
+                            "image/png")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("PNG", resp.get_json()["error"])
+        self.assertEqual(self._j(self.client.get("/api/state"))["builds"], [])
+
+    def test_reset_via_web_deletes_image_file(self):
+        png = make_png()
+        data = self._j(self.client.post(
+            "/api/builds",
+            data={"version": "reset-img-1.0", "prep_minutes": "0",
+                  "image": (io.BytesIO(png), "b.png", "image/png")},
+            content_type="multipart/form-data",
+        ))
+        build_id = data["build_id"]
+        path = engine.image_path(self.image_dir, build_id)
+        self.assertTrue(os.path.isfile(path))
+        self._j(self.client.post("/api/reset", json={}))
+        self.assertFalse(os.path.isfile(path))
+        self.assertEqual(self.gw.get(f"/builds/{build_id}/badge.png").status_code,
+                         404)
 
 
 if __name__ == "__main__":

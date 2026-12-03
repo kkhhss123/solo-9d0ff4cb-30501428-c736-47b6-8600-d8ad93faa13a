@@ -14,11 +14,24 @@
    预算）的候选，自动切为线上；预算不足则继续等，线上照常服务。
 6. 构建切换前再次核对当时预算；切换本身不额外扣预算，只有停机分钟
    占预算。
+
+构建标识图
+----------
+- 提交构建时可附一张不超过 2 MiB 的 PNG（可选）；无图构建照常提交。
+- 图片按构建 id 保存为不可变文件，构建入队与图片落盘是原子的：图片
+  未收齐、超限或保存失败时，构建不会入队。
+- 只有 status=live（演练记为已上线）的构建才可由服务入口读取图片。
+  页面打开时把图片地址固定为当次构建 id，因此换版后旧页面按原地址仍
+  能取回旧图；重置会删除构建记录与图片，旧地址随之失效（即使之后又
+  提交同名版本，新构建的 id 不同）。
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 
 WINDOW_MINUTES = 30
@@ -27,6 +40,9 @@ DEFAULT_CLOCK = 1000
 
 BUILD_WAITING = "waiting"
 BUILD_LIVE = "live"
+
+IMAGE_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 class DrillError(ValueError):
@@ -52,7 +68,10 @@ CREATE TABLE IF NOT EXISTS builds(
     submitted_clock INTEGER NOT NULL,
     prep_minutes INTEGER NOT NULL,
     ready_at INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('waiting', 'live'))
+    status TEXT NOT NULL CHECK (status IN ('waiting', 'live')),
+    has_image INTEGER NOT NULL DEFAULT 0,
+    image_sha256 TEXT,
+    promoted_clock INTEGER
 );
 CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +93,7 @@ def connect(db_path: str) -> sqlite3.Connection:
 def init_db(db_path: str) -> None:
     with connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         row = conn.execute("SELECT id FROM config WHERE id = 1").fetchone()
         if row is None:
             conn.execute(
@@ -81,6 +101,19 @@ def init_db(db_path: str) -> None:
                 (DEFAULT_CLOCK, DEFAULT_BUDGET),
             )
             log_event(conn, "init", f"演练初始化：时钟 {DEFAULT_CLOCK}，预算 {DEFAULT_BUDGET} 分钟")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """给已有命名卷里的旧库补上标识图列（新库由 SCHEMA 直接创建）。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(builds)")}
+    additions = {
+        "has_image": "ALTER TABLE builds ADD COLUMN has_image INTEGER NOT NULL DEFAULT 0",
+        "image_sha256": "ALTER TABLE builds ADD COLUMN image_sha256 TEXT",
+        "promoted_clock": "ALTER TABLE builds ADD COLUMN promoted_clock INTEGER",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            conn.execute(ddl)
 
 
 @contextmanager
@@ -112,6 +145,81 @@ def get_budget(conn: sqlite3.Connection) -> int:
 def window_start(clock_now: int) -> int:
     """最近 30 分钟窗口的下界（含），即 clock_now - 29。"""
     return clock_now - WINDOW_MINUTES + 1
+
+
+def image_path(image_dir: str, build_id: int) -> str:
+    """构建标识图的不可变存储路径（按构建 id，而不是版本号）。"""
+    return os.path.join(image_dir, f"{build_id}.png")
+
+
+def validate_png(data: bytes) -> None:
+    """校验 PNG 完整性与大小上限。
+
+    逐块走到 IEND，能发现“图片未收齐/传输截断”的半张图；仅看文件头
+    不足以证明图片完整。超限时拒绝，且调用方保证构建不入队。
+    """
+    if not isinstance(data, (bytes, bytearray)):
+        raise DrillError("标识图内容无效")
+    if len(data) == 0:
+        raise DrillError("标识图内容为空（未收齐），构建未入队")
+    if len(data) > IMAGE_MAX_BYTES:
+        raise DrillError(
+            f"标识图 {len(data)} 字节，超过 2 MiB（{IMAGE_MAX_BYTES} 字节）上限，构建未入队"
+        )
+    if len(data) < len(PNG_SIGNATURE) or data[:8] != PNG_SIGNATURE:
+        raise DrillError("标识图必须是 PNG 格式，构建未入队")
+
+    pos = len(PNG_SIGNATURE)
+    first = True
+    while True:
+        if pos + 8 > len(data):
+            raise DrillError("PNG 数据不完整（未收齐），构建未入队")
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        chunk_type = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            raise DrillError("PNG 数据不完整（未收齐），构建未入队")
+        if first:
+            if chunk_type != b"IHDR" or length != 13:
+                raise DrillError("PNG 结构无效（缺少 IHDR），构建未入队")
+            first = False
+        if chunk_type == b"IEND":
+            if length != 0:
+                raise DrillError("PNG 结构无效（IEND 长度非 0），构建未入队")
+            if end != len(data):
+                raise DrillError("PNG 在 IEND 之后仍有多余数据，构建未入队")
+            return
+        pos = end
+
+
+def _stage_image(image_dir: str, data: bytes) -> str:
+    """在库事务之外把图片写入临时文件；失败即报错，构建不会入队。"""
+    try:
+        os.makedirs(image_dir, exist_ok=True)
+        fd, staged = tempfile.mkstemp(prefix=".upload-", suffix=".png.tmp", dir=image_dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+            raise
+        return staged
+    except OSError as exc:
+        raise DrillError(f"标识图保存失败，构建未入队：{exc}") from exc
+
+
+def _remove_quietly(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def used_minutes(conn: sqlite3.Connection, clock_now: int | None = None) -> int:
@@ -223,43 +331,74 @@ def withdraw_report(conn: sqlite3.Connection, report_id: int) -> dict:
     return {"report_id": report_id, "promoted": promoted}
 
 
-def submit_build(conn: sqlite3.Connection, version: str, prep_minutes: int) -> dict:
+def submit_build(conn: sqlite3.Connection, version: str, prep_minutes: int,
+                 image: bytes | None = None, image_dir: str | None = None) -> dict:
     if not isinstance(version, str) or not version.strip():
         raise DrillError("版本号不能为空")
     version = version.strip()
     if not isinstance(prep_minutes, int) or prep_minutes < 0:
         raise DrillError("准备延时必须是不小于 0 的整数分钟")
-    with transaction(conn):
-        dup = conn.execute(
-            "SELECT id FROM builds WHERE version = ?", (version,)
-        ).fetchone()
-        if dup is not None:
-            raise DrillError(f"版本 {version} 已存在，版本号必须唯一")
-        clock_now = get_clock(conn)
-        ready_at = clock_now + prep_minutes
-        cur = conn.execute(
-            """
-            INSERT INTO builds(version, submitted_clock, prep_minutes, ready_at, status)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (version, clock_now, prep_minutes, ready_at, BUILD_WAITING),
-        )
-        build_id = cur.lastrowid
-        state = budget_state(conn)
-        if state["exhausted"]:
-            msg = (
-                f"提交构建 {version}（#{build_id}），准备 {prep_minutes} 分钟，"
-                f"将于时钟 {ready_at} 就绪；预算已用完，进入待发，线上版本保持不变"
+    if image is not None:
+        validate_png(image)
+        if not image_dir:
+            raise DrillError("未配置标识图存储目录，构建未入队")
+
+    # 图片先落到临时文件，避免接收/落盘期间占住数据库写锁；
+    # 真正的入队与改名在同一事务内完成，任一步失败都回滚、不留构建。
+    staged = _stage_image(image_dir, image) if image is not None else None
+    placed: str | None = None
+    try:
+        with transaction(conn):
+            dup = conn.execute(
+                "SELECT id FROM builds WHERE version = ?", (version,)
+            ).fetchone()
+            if dup is not None:
+                raise DrillError(f"版本 {version} 已存在，版本号必须唯一")
+            clock_now = get_clock(conn)
+            ready_at = clock_now + prep_minutes
+            cur = conn.execute(
+                """
+                INSERT INTO builds(version, submitted_clock, prep_minutes, ready_at,
+                                   status, has_image, image_sha256)
+                VALUES (?, ?, ?, ?, ?, 0, NULL)
+                """,
+                (version, clock_now, prep_minutes, ready_at, BUILD_WAITING),
             )
-        else:
-            msg = (
-                f"提交构建 {version}（#{build_id}），准备 {prep_minutes} 分钟，"
-                f"将于时钟 {ready_at} 就绪"
-            )
-        log_event(conn, "build_submit", msg)
-        promoted = evaluate_builds(conn)
+            build_id = cur.lastrowid
+            if staged is not None:
+                placed = image_path(image_dir, build_id)
+                try:
+                    os.replace(staged, placed)
+                except OSError as exc:
+                    raise DrillError(f"标识图保存失败，构建未入队：{exc}") from exc
+                staged = None
+                conn.execute(
+                    "UPDATE builds SET has_image = 1, image_sha256 = ? WHERE id = ?",
+                    (hashlib.sha256(image).hexdigest(), build_id),
+                )
+            state = budget_state(conn)
+            if state["exhausted"]:
+                msg = (
+                    f"提交构建 {version}（#{build_id}），准备 {prep_minutes} 分钟，"
+                    f"将于时钟 {ready_at} 就绪；预算已用完，进入待发，线上版本保持不变"
+                )
+            else:
+                msg = (
+                    f"提交构建 {version}（#{build_id}），准备 {prep_minutes} 分钟，"
+                    f"将于时钟 {ready_at} 就绪"
+                )
+            if image is not None:
+                msg += f"；已附标识图（{len(image)} 字节）"
+            log_event(conn, "build_submit", msg)
+            promoted = evaluate_builds(conn)
+    except BaseException:
+        _remove_quietly(staged)
+        _remove_quietly(placed)
+        raise
+    finally:
+        _remove_quietly(staged)
     return {"build_id": build_id, "version": version, "ready_at": ready_at,
-            "promoted": promoted}
+            "has_image": image is not None, "promoted": promoted}
 
 
 def evaluate_builds(conn: sqlite3.Connection) -> list[dict]:
@@ -291,7 +430,8 @@ def evaluate_builds(conn: sqlite3.Connection) -> list[dict]:
             (BUILD_LIVE,),
         ).fetchone()
         conn.execute(
-            "UPDATE builds SET status = ? WHERE id = ?", (BUILD_LIVE, row["id"])
+            "UPDATE builds SET status = ?, promoted_clock = ? WHERE id = ?",
+            (BUILD_LIVE, clock_now, row["id"]),
         )
         prev_ver = previous["version"] if previous else "（无）"
         log_event(
@@ -318,12 +458,23 @@ def set_budget(conn: sqlite3.Connection, budget: int) -> dict:
     return {"budget": budget, "promoted": promoted}
 
 
-def live_version(conn: sqlite3.Connection) -> str | None:
+def live_build(conn: sqlite3.Connection) -> dict | None:
+    """当前线上构建（最新一次切换）。"""
     row = conn.execute(
-        "SELECT version FROM builds WHERE status = ? ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM builds WHERE status = ? ORDER BY id DESC LIMIT 1",
         (BUILD_LIVE,),
     ).fetchone()
-    return row["version"] if row else None
+    return dict(row) if row else None
+
+
+def live_version(conn: sqlite3.Connection) -> str | None:
+    build = live_build(conn)
+    return build["version"] if build else None
+
+
+def get_build(conn: sqlite3.Connection, build_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def list_reports(conn: sqlite3.Connection) -> list[dict]:
@@ -358,9 +509,11 @@ def list_events(conn: sqlite3.Connection, limit: int = 100) -> list[dict]:
 
 
 def snapshot(conn: sqlite3.Connection) -> dict:
+    live = live_build(conn)
     return {
         "budget": budget_state(conn),
-        "live_version": live_version(conn),
+        "live_version": live["version"] if live else None,
+        "live_build_id": live["id"] if live else None,
         "reports": list_reports(conn),
         "builds": list_builds(conn),
         "events": list_events(conn),
@@ -368,13 +521,20 @@ def snapshot(conn: sqlite3.Connection) -> dict:
 
 
 def reset(conn: sqlite3.Connection, budget: int = DEFAULT_BUDGET,
-          clock_now: int = DEFAULT_CLOCK) -> None:
-    """清空演练数据重新开始（测试/页面重置用）。"""
+          clock_now: int = DEFAULT_CLOCK, image_dir: str | None = None) -> None:
+    """清空演练数据重新开始（测试/页面重置用）。
+
+    image_dir 提供时一并删除已保存的标识图；即使文件清理失败，构建记录
+    也已删除，旧图片地址在服务入口同样失效。"""
     if not isinstance(budget, int) or budget < 0:
         raise DrillError("预算必须是不小于 0 的整数")
     if not isinstance(clock_now, int) or clock_now < 0:
         raise DrillError("时钟必须是不小于 0 的整数")
     with transaction(conn):
+        image_ids = [
+            row[0]
+            for row in conn.execute("SELECT id FROM builds WHERE has_image = 1")
+        ]
         conn.execute("DELETE FROM events")
         conn.execute("DELETE FROM builds")
         conn.execute("DELETE FROM downtime_reports")
@@ -383,3 +543,6 @@ def reset(conn: sqlite3.Connection, budget: int = DEFAULT_BUDGET,
             (clock_now, budget),
         )
         log_event(conn, "reset", f"演练重置：时钟 {clock_now}，预算 {budget} 分钟")
+    if image_dir:
+        for build_id in image_ids:
+            _remove_quietly(image_path(image_dir, build_id))

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>服务入口 · 当前生效构建</title>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --text:#e2e8f0; --muted:#94a3b8;
+          --line:#334155; --green:#34d399; --red:#f87171; --blue:#60a5fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  main { max-width:720px; margin:48px auto; padding:0 20px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px; }
+  h1 { font-size:22px; margin:0 0 6px; }
+  .muted { color:var(--muted); }
+  .badge { margin:20px 0; padding:16px; border-radius:10px; background:#0f172a;
+           border:1px dashed var(--line); display:flex; gap:20px; align-items:center; }
+  .badge img { width:120px; height:120px; object-fit:contain; background:#fff;
+               border-radius:8px; image-rendering:pixelated; }
+  .badge.empty { color:var(--red); border-color:rgba(248,113,113,.4); }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 16px; margin-top:12px; }
+  .kv span { color:var(--muted); }
+  .tag { display:inline-block; padding:1px 9px; border-radius:999px;
+         background:rgba(52,211,153,.15); color:var(--green); font-size:12px; }
+  .note { margin-top:18px; padding-top:14px; border-top:1px solid var(--line);
+          font-size:12px; color:var(--muted); }
+  code { color:var(--blue); word-break:break-all; }
+  .err { color:var(--red); }
+</style>
+</head>
+<body>
+<main>
+  <div class="panel">
+    {% if live %}
+    <h1>服务入口 <span class="tag">serving</span></h1>
+    <p class="muted">这里显示的是<strong>打开本页时</strong>实际生效的构建。</p>
+
+    <div class="badge">
+      {% if badge_url %}
+      <img src="{{ badge_url }}" alt="构建 {{ live.version }} 的标识图">
+      <div>
+        <p style="margin:0 0 4px"><b>{{ live.version }}</b> <span class="muted">（构建 #{{ live.id }}）</span></p>
+        <p class="muted" style="margin:0">本页引用的标识图地址：<br><code>{{ badge_url }}</code></p>
+      </div>
+      {% else %}
+      <div>
+        <p style="margin:0"><b>{{ live.version }}</b> <span class="muted">（构建 #{{ live.id }}）</span></p>
+        <p class="err" style="margin:6px 0 0">该线上构建未附标识图</p>
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="kv">
+      <span>演练时钟</span><span>{{ clock_now }} 分钟</span>
+      <span>提交时钟</span><span>{{ live.submitted_clock }}</span>
+      <span>就绪时刻</span><span>{{ live.ready_at }}</span>
+      <span>记为上线</span><span>{{ live.promoted_clock if live.promoted_clock is not none else "–" }}</span>
+    </div>
+
+    <p class="note">
+      此页是打开时的静态快照，图标地址固定为构建 <code>#{{ live.id }}</code> 的
+      <code>{{ prefix }}/builds/{{ live.id }}/badge.png</code>。之后即使切换了新版，
+      这个旧地址仍返回本次构建的原图；演练重置后地址才会失效。
+    </p>
+    {% else %}
+    <h1 class="err">服务入口暂不可用</h1>
+    <p>尚无已切换上线的构建（演练时钟 {{ clock_now }} 分钟）。</p>
+    <p class="muted">待发构建不会提前暴露；请先在控制台提交构建并让演练将其记为上线。</p>
+    {% endif %}
+  </div>
+</main>
+</body>
+</html>

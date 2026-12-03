@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN mkdir -p /data
+RUN mkdir -p /data /data/badge-images
 VOLUME ["/data"]
 
 # MODE 由 docker-compose 指定：web(8000) 或 gateway(8001)

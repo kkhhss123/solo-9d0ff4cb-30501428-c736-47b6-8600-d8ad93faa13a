@@ -6,19 +6,23 @@ services:
       MODE: web
       PORT: "8000"
       DRILL_DB: /data/drill.db
+      IMAGE_DIR: /data/badge-images
     volumes:
       - drill-data:/data
     expose:
       - "8000"
     restart: unless-stopped
 
-  # 服务入口：只暴露当前实际生效的线上版本（只读）
+  # 服务入口：只暴露当前实际生效的线上构建与其标识图（只读）
   gateway:
     build: .
     environment:
       MODE: gateway
       PORT: "8001"
       DRILL_DB: /data/drill.db
+      IMAGE_DIR: /data/badge-images
+      # 经 nginx 暴露在 /gateway/ 下，样例页图片地址带此前缀
+      PUBLIC_PATH_PREFIX: /gateway
     volumes:
       - drill-data:/data
     expose:
